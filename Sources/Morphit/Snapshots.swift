@@ -1,9 +1,11 @@
+#if DEBUG
 import AppKit
 
 /// Development aid: with MORPHIT_SNAPSHOT=<folder> (MORPHIT_SNAPSHOT_ADVANCED=video|audio|image
-/// opens that group's settings; MORPHIT_SNAPSHOT_OPEN=templates|general opens Settings) in the environment, Morphit writes a PNG of each of
-/// its windows (toolbar included) every second, so the layout can be checked without screen
-/// recording permission. Does nothing otherwise.
+/// opens that group's settings; MORPHIT_SNAPSHOT_OPEN=templates|general opens Settings;
+/// MORPHIT_SNAPSHOT_FILES=path1:path2 adds files on launch; MORPHIT_SNAPSHOT_DURATION=<sec> quits
+/// after capturing) in the environment, Morphit writes a PNG of each of its windows every second.
+/// Compiled only in DEBUG builds.
 @MainActor
 enum Snapshots {
     private static var timer: Timer?
@@ -12,14 +14,26 @@ enum Snapshots {
         let env = ProcessInfo.processInfo.environment
         guard let dir = env["MORPHIT_SNAPSHOT"] else { return }
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        if let rawFiles = env["MORPHIT_SNAPSHOT_FILES"], !rawFiles.isEmpty {
+            let urls = rawFiles.split(separator: ":").map { URL(fileURLWithPath: String($0)) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                Converter.shared.add(urls)
+            }
+        }
+
+        if let dur = env["MORPHIT_SNAPSHOT_DURATION"].flatMap(Double.init), dur > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + dur) {
+                NSApp.terminate(nil)
+            }
+        }
+
         // MORPHIT_FRAMELOG=1: window sizes every 10 ms in <dir>/frames.log, to check that resizes animate.
         if env["MORPHIT_FRAMELOG"] != nil {
             let log = URL(fileURLWithPath: dir).appendingPathComponent("frames.log")
             FileManager.default.createFile(atPath: log.path, contents: nil)
             let h = try? FileHandle(forWritingTo: log)
             let start = Date()
-            // Read from the window server on a background thread: AppKit's resize animation keeps
-            // the main thread busy, so a main-thread timer would miss the intermediate sizes.
             let pid = ProcessInfo.processInfo.processIdentifier
             let burst = env["MORPHIT_FRAMELOG"] == "burst"
             if burst { try? FileManager.default.createDirectory(atPath: dir + "/burst", withIntermediateDirectories: true) }
@@ -35,13 +49,10 @@ enum Snapshots {
                         return "\(Int(b["Width"] as? Double ?? 0))x\(Int(b["Height"] as? Double ?? 0))@\(Int(b["X"] as? Double ?? 0))\(on ? "" : "(off)")\(alpha < 1 ? String(format: "(a%.1f)", alpha) : "")"
                     }.joined(separator: " ")
                     h?.write(Data(String(format: "%.3f %@\n", Date().timeIntervalSince(start), line).utf8))
-                    // MORPHIT_FRAMELOG=burst: also the real pixels of each window opened after launch,
-                    // every frame for its first 1.5 s, in <dir>/burst (to see how a window appears).
                     if burst {
                         let now = Date().timeIntervalSince(start)
                         for w in mine {
                             guard let n = w[kCGWindowNumber as String] as? Int else { continue }
-                            // Restarts each time the window comes (back) on screen, visible.
                             let shown = (w[kCGWindowIsOnscreen as String] as? Bool) == true && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
                             if !shown { firstSeen[n] = nil; continue }
                             if firstSeen[n] == nil { firstSeen[n] = now }
@@ -54,7 +65,6 @@ enum Snapshots {
                 }
             }
         }
-        // MORPHIT_FRAMELOG: also the window with the focus every 20 ms, in <dir>/key.log.
         if env["MORPHIT_FRAMELOG"] != nil {
             let start = Date()
             FileManager.default.createFile(atPath: dir + "/key.log", contents: nil)
@@ -68,7 +78,6 @@ enum Snapshots {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             MainActor.assumeIsolated {
-                // Which window has the focus (to check that nothing steals it).
                 let key = NSApp.keyWindow.map { $0.title.isEmpty ? "main window" : $0.title } ?? "none"
                 try? (key + "\n").write(toFile: "\(dir)/key.txt", atomically: true, encoding: .utf8)
                 for (i, w) in NSApp.windows.enumerated() where w.isVisible {
@@ -78,8 +87,6 @@ enum Snapshots {
                     frameView.cacheDisplay(in: b, to: rep)
                     let name = w.title.isEmpty ? "window\(i)" : w.title.replacingOccurrences(of: " ", with: "-")
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(name).png"))
-                    // The window as the window server composites it (materials, vibrancy), which
-                    // cacheDisplay doesn't draw. An app may capture its own windows without permission.
                     if let img = WindowCapture.image(w.windowNumber) {
                         try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?
                             .write(to: URL(fileURLWithPath: "\(dir)/\(name)-screen.png"))
@@ -105,3 +112,4 @@ enum WindowCapture {
         fn?(.null, 1 << 3, UInt32(windowNumber), 1 | (nominal ? 1 << 4 : 1 << 3))?.takeRetainedValue()
     }
 }
+#endif

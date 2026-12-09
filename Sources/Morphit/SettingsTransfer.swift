@@ -30,16 +30,26 @@ struct SettingsBackup: Codable {
     }
 
     /// Applies the general settings; the templates replace the current ones or are added to them
-    /// (a name already in use gets a number).
+    /// (a name already in use gets a number). Imported values are sanitised before applying.
     @MainActor func apply(replacingTemplates: Bool) {
         if let c = cpuLevel { Prefs.cpu = c }
-        if let f = outputFolder { Prefs.outputFolder = f.isEmpty ? nil : URL(fileURLWithPath: f) }
+        if let f = outputFolder {
+            if f.isEmpty {
+                Prefs.outputFolder = nil
+            } else {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: f, isDirectory: &isDir), isDir.boolValue {
+                    Prefs.outputFolder = URL(fileURLWithPath: f)
+                }
+            }
+        }
         if let t = trashOriginals { Prefs.trashOriginals = t }
         let store = TemplateStore.shared
-        if replacingTemplates, !templates.isEmpty {
-            store.templates = templates
+        let clean = templates.map { $0.sanitized() }
+        if replacingTemplates, !clean.isEmpty {
+            store.templates = clean
         } else {
-            for t in templates { store.add(t) }
+            for t in clean { store.add(t) }
         }
     }
 }

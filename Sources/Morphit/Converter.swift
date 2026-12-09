@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 
 /// One file in the list.
 @MainActor @Observable
@@ -92,9 +93,14 @@ final class Converter {
     // MARK: Adding files
 
     func add(_ urls: [URL]) {
+        Task { await addAsync(urls) }
+    }
+
+    func addAsync(_ urls: [URL]) async {
+        let expanded = await Task.detached(priority: .userInitiated) { Self.expand(urls) }.value
         var existing = Set(jobs.map { $0.url.standardizedFileURL.path })
         var added: [Job] = []
-        for url in expand(urls) where existing.insert(url.standardizedFileURL.path).inserted {
+        for url in expanded where existing.insert(url.standardizedFileURL.path).inserted {
             let j = Job(url: url)
             jobs.append(j)
             added.append(j)
@@ -107,12 +113,16 @@ final class Converter {
         guard !list.isEmpty else { return }
         Task {
             for j in list where j.detail.isEmpty && jobs.contains(where: { $0.id == j.id }) {
-                if j.kind == .image, j.url.pathExtension.lowercased() != "gif" {
-                    let url = j.url
+                let url = j.url
+                if j.kind == .image, url.pathExtension.lowercased() != "gif" {
                     if let i = await Task.detached(priority: .utility, operation: { ImageConvert.info(url) }).value {
                         j.detail = "\(i.width)×\(i.height)"
                     }
-                } else if let info = try? await Probe.run(j.url), info.video != nil || !info.audio.isEmpty {
+                } else if j.kind == nil,
+                          let i = await Task.detached(priority: .utility, operation: { ImageConvert.info(url) }).value {
+                    j.kind = .image
+                    j.detail = "\(i.width)×\(i.height)"
+                } else if let info = try? await Probe.run(url), info.video != nil || !info.audio.isEmpty {
                     if j.kind == nil { j.kind = info.video != nil ? .video : .audio }
                     if j.detail.isEmpty { j.detail = describe(info) }
                 } else if j.kind == nil {
@@ -123,7 +133,7 @@ final class Converter {
     }
 
     /// Files as they are; folders searched recursively for audio, video and images.
-    private func expand(_ urls: [URL]) -> [URL] {
+    nonisolated private static func expand(_ urls: [URL]) -> [URL] {
         var out: [URL] = []
         for url in urls {
             var isDir: ObjCBool = false
@@ -232,27 +242,38 @@ final class Converter {
     }
 
     /// Undoes the last conversion: the new files are deleted and the originals that went to the
-    /// Trash come back where they were. The rows are ready to convert again.
+    /// Trash come back where they were. File I/O runs off the main thread.
     func undoLast() {
-        for job in undoable {
-            guard case .done(let out) = job.status else { continue }
-            // The original comes back first; the new file goes only once the original is safe.
-            if job.trashed {
-                guard let t = job.trashedTo, !FileManager.default.fileExists(atPath: job.url.path),
-                      (try? FileManager.default.moveItem(at: t, to: job.url)) != nil else {
-                    job.note = "Not undone: the original couldn’t be put back from the Trash."
-                    continue
-                }
-                job.trashed = false
-                job.trashedTo = nil
-            }
-            if out.standardizedFileURL.path != job.url.standardizedFileURL.path {
-                try? FileManager.default.removeItem(at: out)
-            }
-            job.status = .ready
-            job.note = nil
+        let items: [(job: Job, out: URL, trashed: Bool, trashedTo: URL?, orig: URL)] = undoable.compactMap { j in
+            guard case .done(let out) = j.status else { return nil }
+            return (j, out, j.trashed, j.trashedTo, j.url)
         }
+        guard !items.isEmpty else { return }
         lastBatch = []
+        Task {
+            for item in items {
+                let ok = await Task.detached(priority: .userInitiated) { () -> Bool in
+                    if item.trashed {
+                        guard let t = item.trashedTo, !FileManager.default.fileExists(atPath: item.orig.path),
+                              (try? FileManager.default.moveItem(at: t, to: item.orig)) != nil else {
+                            return false
+                        }
+                    }
+                    if item.out.standardizedFileURL.path != item.orig.standardizedFileURL.path {
+                        try? FileManager.default.removeItem(at: item.out)
+                    }
+                    return true
+                }.value
+                if ok {
+                    item.job.trashed = false
+                    item.job.trashedTo = nil
+                    item.job.status = .ready
+                    item.job.note = nil
+                } else {
+                    item.job.note = "Not undone: the original couldn’t be put back from the Trash."
+                }
+            }
+        }
     }
 
     /// Removes the group's files that aren't converting.
@@ -278,8 +299,22 @@ final class Converter {
         case (.audio?, .video): job.status = .skipped("Audio can’t become a video."); return
         case (.audio?, .image), (.video?, .image): job.status = .skipped("Choose an audio or video template for this file."); return
         case (nil, .image): job.status = .skipped("Not an image."); return
-        case (nil, _): break   // unknown type: let ffprobe decide
-        default: break
+        case (nil, .audio), (nil, .video): break   // unknown type: let ffprobe decide
+        }
+
+        if let folder {
+            var isDir: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir) {
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                } catch {
+                    job.status = .failed("Output folder “\(folder.lastPathComponent)” is unavailable.")
+                    return
+                }
+            } else if !isDir.boolValue {
+                job.status = .failed("Output destination “\(folder.lastPathComponent)” isn’t a folder.")
+                return
+            }
         }
 
         let out = outputURL(for: input, format: t.format, folder: folder, reserved: reserved)
@@ -293,7 +328,7 @@ final class Converter {
 
         do {
             if target == .image {
-                if let i = ImageConvert.info(input) {
+                if let i = await Task.detached(priority: .utility, operation: { ImageConvert.info(input) }).value {
                     let (w, h) = ImageConvert.outputSize(width: i.width, height: i.height, t.image)
                     job.detail = (w, h) == (i.width, i.height) ? "\(i.width)×\(i.height)" : "\(i.width)×\(i.height) → \(w)×\(h)"
                 }
@@ -308,9 +343,20 @@ final class Converter {
                     : try MediaPlan.video(info, t, input: input, output: part, threads: cpu.threadsPerJob)
                 job.note = plan.notes.first
                 let duration = plan.duration
+                let throttle = OSAllocatedUnfairLock(initialState: (lastTime: ContinuousClock.Instant.now - .seconds(1), lastValue: -1.0))
                 try await runFFmpeg(plan.args, qos: cpu.qos) { seconds in
                     guard duration > 0 else { return }
                     let f = min(1, seconds / duration)
+                    let shouldSend = throttle.withLock { state -> Bool in
+                        let now = ContinuousClock.Instant.now
+                        if f >= 1 || abs(f - state.lastValue) >= 0.01 || now - state.lastTime >= .milliseconds(80) {
+                            state.lastTime = now
+                            state.lastValue = f
+                            return true
+                        }
+                        return false
+                    }
+                    guard shouldSend else { return }
                     Task { @MainActor in if case .running = job.status { job.status = .running(f) } }
                 }
             }

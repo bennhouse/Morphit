@@ -75,107 +75,193 @@ final class AppModel {
             }
         }
     }
+
+    func convertAll() {
+        let converter = Converter.shared
+        for k in [MediaKind.video, .audio, .image] {
+            guard let t = draft(k) else { continue }
+            converter.enqueue(converter.jobs.filter { $0.kind == k }, t)
+        }
+    }
+
+    var canStart: Bool {
+        Converter.shared.jobs.contains { j in j.kind.map { draft($0) != nil } == true && Converter.startable(j) }
+    }
 }
 
+/// Morphit's main window in the Studio Matte style: 40 pt top bar on `window`, 1 pt hairline,
+/// flat `page` holding either the recessed drop well or collapsible sections with striped rows,
+/// 30 pt status bar, and a dimmed modal popup panel for group settings.
 struct ContentView: View {
     @Environment(AppModel.self) private var model
     @State private var converter = Converter.shared
     @State private var store = TemplateStore.shared
     @State private var dropTargeted = false
+    @State private var fullScreen = false
+    @State private var collapsed: Set<String> = []
+    @State private var rowHitLock = false
+    @State private var lockTask: Task<Void, Never>?
+    @State private var activePopup: MediaKind? = nil
+    @State private var namingKind: MediaKind? = nil
+    @State private var newName = ""
     @Environment(\.openSettings) private var openSettings
 
+    private static let rowHeight: CGFloat = 46
+    private static let statusBarHeight: CGFloat = 30
+
     var body: some View {
-        Group {
-            if converter.jobs.isEmpty {
-                DropZone(targeted: dropTargeted)
-            } else {
-                ScrollView {
-                    VStack(spacing: 14) {
-                        ForEach(groups, id: \.id) { GroupCard(group: $0) }
+        let modalOpen = activePopup != nil || namingKind != nil
+        ZStack {
+            VStack(spacing: 0) {
+                TopBar(fullScreen: fullScreen)
+                Hairline()
+                ZStack {
+                    if converter.jobs.isEmpty {
+                        DropZone(targeted: dropTargeted)
+                    } else {
+                        groupList
                     }
-                    .padding(.horizontal, Layout.gutter).padding(.top, Layout.top).padding(.bottom, Layout.gutter)
+                    if dropTargeted && !converter.jobs.isEmpty {
+                        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        shape
+                            .strokeBorder(Color.lineStrong, lineWidth: 1)
+                            .background(shape.fill(Color.white.opacity(0.03)))
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.page)
+                .dropDestination(for: URL.self) { urls, _ in
+                    let files = urls.filter(\.isFileURL)
+                    guard !files.isEmpty else { return false }
+                    converter.add(files)
+                    return true
+                } isTargeted: { dropTargeted = $0 }
+                Hairline()
+                StatusBar(height: Self.statusBarHeight)
+            }
+            .disabled(modalOpen)
+
+            if let kind = activePopup {
+                GroupSettingsPopup(kind: kind,
+                                   close: { withAnimation(Motion.anim(Motion.standard)) { activePopup = nil } },
+                                   requestSaveAsNew: { suggested in
+                                       newName = suggested
+                                       withAnimation(Motion.anim(Motion.standard)) {
+                                           activePopup = nil
+                                           namingKind = kind
+                                       }
+                                   })
+                    .transition(.opacity)
+                    .zIndex(10)
+            }
+
+            if let kind = namingKind {
+                NewTemplatePopup(name: $newName,
+                                 save: {
+                                     let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                     if !trimmed.isEmpty { model.saveAsNew(kind, name: trimmed) }
+                                     withAnimation(Motion.anim(Motion.standard)) { namingKind = nil }
+                                 },
+                                 close: { withAnimation(Motion.anim(Motion.standard)) { namingKind = nil } })
+                    .transition(.opacity)
+                    .zIndex(11)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .dropDestination(for: URL.self) { urls, _ in
-            let files = urls.filter(\.isFileURL)
-            guard !files.isEmpty else { return false }
-            converter.add(files)
-            return true
-        } isTargeted: { dropTargeted = $0 }
-        .safeAreaInset(edge: .bottom, spacing: 0) { Footer() }
+        .ignoresSafeArea(.container, edges: .top)
+        .background(Color.window)
+        .background(WindowHook(onWindow: { WindowChrome.configure($0) }, onFullScreen: { fs in
+            withAnimation(Motion.anim(Motion.standard)) { fullScreen = fs }
+        }))
+        .tint(.white)
+        .focusEffectDisabled()
+        .preferredColorScheme(.dark)
         .frame(minWidth: 640, minHeight: 440)
-        .tone(.primary)
-        .toolbar { toolbar }
-        .navigationTitle("")
         .onChange(of: store.templates) { model.templatesChanged() }
         .onAppear {
-            // Development aid with MORPHIT_SNAPSHOT: MORPHIT_SNAPSHOT_OPEN=templates|general opens Settings.
+            #if DEBUG
             let env = ProcessInfo.processInfo.environment
             if env["MORPHIT_SNAPSHOT"] != nil, let tab = env["MORPHIT_SNAPSHOT_OPEN"].flatMap(SettingsTab.init(rawValue:)) {
                 SettingsTab.requested = tab
                 openSettings()
-            } else {
-                // Builds the Settings window invisibly once the main window is up (see SettingsPreload).
+            } else if env["MORPHIT_SNAPSHOT"] == nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { SettingsPreload.start { openSettings() } }
             }
-            // MORPHIT_SNAPSHOT_CONVERT=1: converts everything 4 s after launch, to see the rows afterwards.
+            if let adv = env["MORPHIT_SNAPSHOT_ADVANCED"].flatMap(MediaKind.init(rawValue:)) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    withAnimation(Motion.anim(Motion.standard)) { activePopup = adv }
+                }
+            }
             if env["MORPHIT_SNAPSHOT"] != nil, env["MORPHIT_SNAPSHOT_CONVERT"] != nil {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { convertAll() }
-                // MORPHIT_SNAPSHOT_UNDO=<s>: then presses Undo that many seconds after launch.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { model.convertAll() }
                 if let t = env["MORPHIT_SNAPSHOT_UNDO"].flatMap(Double.init) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + t) {
-                        withAnimation(.smooth(duration: 0.3)) { converter.undoLast() }
+                        withAnimation(Motion.anim(Motion.standard)) { converter.undoLast() }
                     }
                 }
             }
+            #else
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { SettingsPreload.start { openSettings() } }
+            #endif
         }
+        .onDisappear { lockTask?.cancel() }
     }
 
-    // Title on the left like the other apps; icon buttons on the right.
-    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            HStack(spacing: 10) {
-                SpinningIcon(running: converter.isRunning)
-                Text("Morphit").font(.system(size: 17, weight: .bold))
+    private var groupList: some View {
+        let allGroups = groups
+        return GeometryReader { geo in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(allGroups.enumerated()), id: \.element.id) { idx, group in
+                        let isOpen = !collapsed.contains(group.id)
+                        if idx > 0 { Hairline() }
+                        GroupHeaderRow(group: group,
+                                       isOpen: isOpen,
+                                       toggle: { toggleSection(group.id) },
+                                       openSettings: {
+                                           if let k = group.kind {
+                                               withAnimation(Motion.anim(Motion.standard)) { activePopup = k }
+                                           }
+                                       })
+                        Hairline()
+                        if isOpen {
+                            ForEach(Array(group.jobs.enumerated()), id: \.element.id) { rowIdx, job in
+                                JobRow(job: job, isOdd: rowIdx % 2 == 1)
+                                    .allowsHitTesting(!rowHitLock)
+                            }
+                        }
+                    }
+                    let visibleRows = allGroups.reduce(0) { acc, g in acc + (collapsed.contains(g.id) ? 0 : g.jobs.count) }
+                    let estimatedContent = CGFloat(allGroups.count) * 44 + CGFloat(visibleRows) * Self.rowHeight
+                    if estimatedContent < geo.size.height {
+                        let startIdx = allGroups.last.map { collapsed.contains($0.id) ? 0 : $0.jobs.count } ?? 0
+                        EmptyStripes(startIndex: startIdx, rowHeight: Self.rowHeight)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: max(40, geo.size.height - estimatedContent))
+                    } else {
+                        Color.clear.frame(height: 40)
+                    }
+                }
+                .overlayScroller()
             }
-            .padding(.leading, 6)
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button { MainActions.openPanel() } label: { Label("Add Files", systemImage: "plus").toolbarIcon() }
-                .help("Add files or folders (⌘O)")
-            Button { converter.clearFinished() } label: { Label("Clear Finished", systemImage: "eraser").toolbarIcon() }
-                .help("Remove the files that have been converted (or failed or were stopped) from the list")
-                // Only once some file has been through a conversion (done, failed, skipped or
-                // stopped): before that there is nothing to tidy away.
-                .disabled(!converter.jobs.contains(where: \.isFinished))
-            if converter.isRunning {
-                Button { converter.stop() } label: { Label("Stop", systemImage: "stop.fill").toolbarIcon() }
-                    .help("Stop converting (⌘.)")
-                    .keyboardShortcut(".", modifiers: .command)
-            } else {
-                Button { convertAll() } label: { Label("Convert All", systemImage: "play.fill").toolbarIcon() }
-                    .help("Convert every group with its own template (⌘↩)")
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!canStart)
-            }
+            .scrollIndicators(.automatic)
         }
     }
 
-    /// Every group with its own template.
-    private func convertAll() {
-        for k in [MediaKind.video, .audio, .image] {
-            guard let t = model.draft(k) else { continue }
-            converter.enqueue(converter.jobs.filter { $0.kind == k }, t)
+    /// Locks row hover/clicks briefly while a section animates height, unlocked by timer (§9).
+    private func toggleSection(_ id: String) {
+        rowHitLock = true
+        lockTask?.cancel()
+        withAnimation(Motion.anim(Motion.standard)) {
+            if collapsed.contains(id) { collapsed.remove(id) } else { collapsed.insert(id) }
+        }
+        lockTask = Task {
+            try? await Task.sleep(for: .milliseconds(450))
+            if !Task.isCancelled { rowHitLock = false }
         }
     }
 
-    private var canStart: Bool {
-        converter.jobs.contains { j in j.kind.map { model.draft($0) != nil } == true && Converter.startable(j) }
-    }
-
-    /// Video, audio, images, then files that are none of those, each in the order they were added.
     private var groups: [FileGroup] {
         var out = [MediaKind.video, .audio, .image].compactMap { k -> FileGroup? in
             let list = converter.jobs.filter { $0.kind == k }
@@ -215,158 +301,207 @@ enum MainActions {
     }
 }
 
-// MARK: - Empty window
+// MARK: - Top bar (§4, §7)
 
-struct DropZone: View {
-    var targeted: Bool
+/// 40 pt bar in place of the title bar: "+" on the left after the traffic lights,
+/// Clear Finished and Play/Stop on the right, empty middle drags the window.
+struct TopBar: View {
+    @Environment(AppModel.self) private var model
+    @State private var converter = Converter.shared
+    let fullScreen: Bool
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: 48, weight: .light))
-                .tone(targeted ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-            Text("Drop files to convert")
-                .font(.title2.weight(.semibold))
-            Text("Audio, video and images, or whole folders. Each kind gets its own group and template. You can also use + or drop files on the Dock icon.")
-                .multilineTextAlignment(.center)
-                .tone(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 420)
-            if !Tools.missing.isEmpty {
-                Label("Missing tools: \(Tools.missing.joined(separator: ", ")). Rebuild the app with scripts/build-app.sh.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .padding(.top, 8)
+        HStack(spacing: 4) {
+            IconButton(symbol: "plus", size: 32, symbolSize: 15, weight: .medium, label: "Add Files (⌘O)") {
+                MainActions.openPanel()
             }
+            DragArea().frame(maxWidth: .infinity, maxHeight: .infinity)
+            IconButton(symbol: "eraser", size: 32, symbolSize: 15, weight: .medium, label: "Clear Finished") {
+                converter.clearFinished()
+            }
+            .disabled(!converter.jobs.contains(where: \.isFinished))
+            RunStopButton(running: converter.isRunning, canStart: model.canStart, start: { model.convertAll() }, stop: { converter.stop() })
         }
-        .padding(32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            // Shown only while files are dragged over the window.
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
-                .padding(Layout.gutter)
-                .opacity(targeted ? 1 : 0)
-        }
-        .animation(.smooth(duration: 0.2), value: targeted)
+        .padding(.leading, fullScreen ? WindowChrome.fullScreenInset : WindowChrome.lightsWidth)
+        .padding(.trailing, 10)
+        .frame(height: WindowChrome.barHeight)
+        .background(DragArea())
     }
 }
 
-// MARK: - Group
-
-/// One kind of file: its template, its files, and a button to convert just these.
-struct GroupCard: View {
-    let group: FileGroup
-    @Environment(AppModel.self) private var model
-    @State private var converter = Converter.shared
-    @State private var showAdvanced = false
-    @State private var naming = false
-    @State private var newName = ""
+/// Start button that turns into a spinner while work runs, and reveals stop on hover (§7).
+private struct RunStopButton: View {
+    let running: Bool
+    let canStart: Bool
+    let start: () -> Void
+    let stop: () -> Void
+    @State private var hover = false
 
     var body: some View {
-        Card {
-            header
-        } content: {
-            VStack(spacing: 0) {
-                ForEach(Array(group.jobs.enumerated()), id: \.element.id) { i, job in
-                    if i > 0 { Divider().padding(.leading, 40) }
-                    JobRow(job: job)
-                }
-            }
-        }
-        .onAppear {
-            // Development aid: MORPHIT_SNAPSHOT_ADVANCED=video|audio|image opens that group's settings.
-            if ProcessInfo.processInfo.environment["MORPHIT_SNAPSHOT_ADVANCED"] == group.kind?.rawValue {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { showAdvanced = true }
-            }
-        }
-        .alert("New Template", isPresented: $naming) {
-            TextField("Name", text: $newName)
-            Button("Save") {
-                if let k = group.kind, !newName.trimmingCharacters(in: .whitespaces).isEmpty { model.saveAsNew(k, name: newName) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Saves these settings as a template you can pick again later.")
-        }
-    }
-
-    @ViewBuilder private var header: some View {
-        Label(group.title, systemImage: group.kind?.symbol ?? "questionmark.square.dashed")
-            .font(.headline)
-            .fixedSize()
-        if let k = group.kind {
-            TemplateMenu(group: k)
-            if model.isModified(k) {
-                Text("Modified").font(.caption)
-                    .padding(.horizontal, 6).padding(.vertical, 1)
-                    .background(Capsule().fill(Color.primary.opacity(0.08)))
-                    .tone(.secondary)
-            }
-            Spacer(minLength: 6)
-            Text(status).font(.callout).monospacedDigit().tone(.secondary).lineLimit(1)
-            Button { showAdvanced.toggle() } label: { Image(systemName: "slider.horizontal.3") }
-                .buttonStyle(.borderless)
-                .help(model.draft(k).map { "Settings for this group: \($0.summary)" } ?? "Settings for this group")
-                .disabled(model.draft(k) == nil)
-                .popover(isPresented: $showAdvanced, arrowEdge: .bottom) { advanced(k) }
-            // X on the left, Play on the right.
-            clearGroupButton
-            if let d = model.draft(k) {
-                Button { converter.enqueue(group.jobs, d) } label: { Image(systemName: "play.fill") }
-                    .buttonStyle(.borderless)
-                    .help("Convert these files to \(d.name)")
-                    .disabled(!group.jobs.contains(where: Converter.startable))
-            }
-        } else {
-            Spacer(minLength: 6)
-            Text("Not audio, video or images").font(.callout).tone(.secondary)
-            clearGroupButton
-        }
-    }
-
-    private var clearGroupButton: some View {
-        Button { converter.clear(group.jobs) } label: { Image(systemName: "xmark.circle") }
-            .buttonStyle(.borderless)
-            .help("Remove these files from the list")
-    }
-
-    @ViewBuilder private func advanced(_ k: MediaKind) -> some View {
-        if let binding = model.binding(k) {
-            VStack(spacing: 0) {
-                HStack {
-                    let t = binding.wrappedValue
-                    Text(t.name == t.format.title ? t.name : "\(t.name) · \(t.format.title)").font(.headline)
-                    Spacer()
-                    Menu("Save") {
-                        Button("Save to “\(model.saved(k)?.name ?? binding.wrappedValue.name)”") { model.saveToTemplate(k) }
-                        Button("Save as New Template…") {
-                            newName = TemplateStore.shared.uniqueName(binding.wrappedValue.name)
-                            showAdvanced = false
-                            naming = true
-                        }
-                        Divider()
-                        Button("Revert to Template") { model.revert(k) }
+        if running {
+            Button(action: stop) {
+                ZStack {
+                    if hover {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.strong)
+                    } else {
+                        Spinner(size: 13)
                     }
-                    .fixedSize()
-                    .disabled(!model.isModified(k))
                 }
-                .padding(.horizontal, 16).padding(.top, 12)
-                Form {
-                    ParameterForm(t: binding, collapsible: true)
-                }
-                .formStyle(.grouped)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.white.opacity(hover ? 0.10 : 0)))
+                .contentShape(Circle())
             }
-            .frame(width: 420, height: 400)
+            .buttonStyle(.plain)
+            .help("Stop converting (⌘.)")
+            .accessibilityLabel("Stop converting")
+            .keyboardShortcut(".", modifiers: .command)
+            .onHover { h in withAnimation(Motion.hover) { hover = h } }
+        } else {
+            IconButton(symbol: "play.fill", size: 32, symbolSize: 15, weight: .medium, label: "Convert All (⌘↩)", action: start)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canStart)
         }
+    }
+}
+
+// MARK: - Empty state (§13)
+
+/// Soft recessed drop well ("incavo vuoto", §13): 3.5% primary fill, 5% border, radius 10,
+/// no dashed border, left-aligned copy and neutral raised action button.
+struct DropZone: View {
+    var targeted: Bool
+    @AppStorage("outputFolder") private var outputFolder: String = ""
+
+    var body: some View {
+        let well = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 14) {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 22, weight: .regular))
+                .foregroundStyle(targeted ? Color.strong : Color.quiet)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Drop files to convert")
+                    .font(.system(size: TypeScale.title, weight: .semibold))
+                    .foregroundStyle(Color.strong)
+                Text(targeted
+                     ? "Release to add files to the list."
+                     : "Audio, video and images, or whole folders. Each kind gets its own group and template.")
+                    .font(.system(size: TypeScale.body))
+                    .foregroundStyle(Color.soft)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                RaisedButton(title: "Add Files…") { MainActions.openPanel() }
+            }
+            .padding(.top, 2)
+            Text(outputFolder.isEmpty
+                 ? "Saved next to originals"
+                 : "Saved to \((outputFolder as NSString).abbreviatingWithTildeInPath)")
+                .font(.system(size: TypeScale.small))
+                .foregroundStyle(Color.quiet)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if !Tools.missing.isEmpty {
+                HStack(spacing: 8) {
+                    StatusPill(text: "Missing tools", tone: .danger)
+                    Text("\(Tools.missing.joined(separator: ", ")). Rebuild with scripts/build-app.sh.")
+                        .font(.system(size: TypeScale.small))
+                        .foregroundStyle(Color.soft)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: 440, alignment: .leading)
+        .background(well.fill(Color.white.opacity(targeted ? 0.05 : 0.03)))
+        .overlay(well.strokeBorder(targeted ? Color.lineStrong : Color.line, lineWidth: 1))
+        .padding(.horizontal, 28)
+        .animation(Motion.hover, value: targeted)
+    }
+}
+
+// MARK: - Collapsible group header (§9)
+
+struct GroupHeaderRow: View {
+    let group: FileGroup
+    let isOpen: Bool
+    let toggle: () -> Void
+    let openSettings: () -> Void
+    @Environment(AppModel.self) private var model
+    @State private var converter = Converter.shared
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: toggle) {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Color.quiet)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .animation(Motion.anim(Motion.standard), value: isOpen)
+                        .frame(width: 12)
+                    Text(group.title)
+                        .font(.system(size: TypeScale.large, weight: .semibold))
+                        .foregroundStyle(hover ? Color.strong : Color.soft)
+                        .fixedSize()
+                    Text(status)
+                        .font(.system(size: TypeScale.body))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { h in withAnimation(Motion.hover) { hover = h } }
+
+            if let k = group.kind {
+                Spacer(minLength: 8)
+                if model.isModified(k) {
+                    StatusPill(text: "Modified", tone: .caution)
+                }
+                TemplateMenu(group: k)
+                IconButton(symbol: "slider.horizontal.3", size: 26, symbolSize: 12, weight: .semibold,
+                           label: model.draft(k).map { "Settings: \($0.summary)" } ?? "Group settings",
+                           action: openSettings)
+                    .disabled(model.draft(k) == nil)
+                IconButton(symbol: "xmark", size: 26, symbolSize: 11, weight: .semibold,
+                           label: "Remove group from list") {
+                    converter.clear(group.jobs)
+                }
+                if let d = model.draft(k) {
+                    IconButton(symbol: "play.fill", size: 26, symbolSize: 11, weight: .semibold,
+                               label: "Convert to \(d.name)") {
+                        converter.enqueue(group.jobs, d)
+                    }
+                    .disabled(!group.jobs.contains(where: Converter.startable))
+                }
+            } else {
+                Spacer(minLength: 8)
+                Text("Not audio, video or images")
+                    .font(.system(size: TypeScale.small))
+                    .foregroundStyle(Color.quiet)
+                IconButton(symbol: "xmark", size: 26, symbolSize: 11, weight: .semibold,
+                           label: "Remove files from list") {
+                    converter.clear(group.jobs)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 42)
+        .background(Color.page)
     }
 
     private var status: String {
         let n = group.jobs.count
         let done = group.jobs.filter { if case .done = $0.status { true } else { false } }.count
         let failed = group.jobs.filter { if case .failed = $0.status { true } else { false } }.count
-        return ["\(n) \(n == 1 ? "file" : "files")", done > 0 ? "\(done) converted" : nil, failed > 0 ? "\(failed) failed" : nil]
-            .compactMap { $0 }.joined(separator: " · ")
+        return ["\(n) \(n == 1 ? "file" : "files")",
+                done > 0 ? "\(done) converted" : nil,
+                failed > 0 ? "\(failed) failed" : nil]
+            .compactMap { $0 }.joined(separator: " - ")
     }
 }
 
@@ -378,7 +513,7 @@ struct TemplateMenu: View {
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        Menu {
+        RaisedMenu(title: model.draft(group)?.name ?? "No template", maxWidth: 180, compact: true) {
             ForEach(AppModel.kinds(for: group)) { kind in
                 let list = store.templates.filter { $0.format.kind == kind }
                 if !list.isEmpty {
@@ -393,36 +528,44 @@ struct TemplateMenu: View {
             }
             Divider()
             Button("Edit Templates…") { SettingsTab.requested = .templates; openSettings() }
-        } label: {
-            Text(model.draft(group)?.name ?? "No template")
         }
-        .controlSize(.small)
-        .fixedSize()
         .help("Conversion template for these files")
     }
 }
 
-// MARK: - File row
+// MARK: - File row (§9, §12)
 
 struct JobRow: View {
     let job: Job
+    let isOdd: Bool
     @State private var converter = Converter.shared
+    @State private var hover = false
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: job.url.path))
-                .resizable().frame(width: 28, height: 28)
+            FormatPill(ext: job.url.pathExtension.uppercased(), kind: job.kind)
+                .frame(width: 54, alignment: .center)
             VStack(alignment: .leading, spacing: 2) {
-                Text(job.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                Text(job.url.lastPathComponent)
+                    .font(.system(size: TypeScale.body))
+                    .foregroundStyle(Color.strong)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 subtitle
-                    .font(.caption)
+                    .font(.system(size: TypeScale.small))
+                    .monospacedDigit()
                     .lineLimit(2)
             }
             Spacer(minLength: 12)
             trailing
         }
-        .padding(.vertical, 5)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(minHeight: 46)
+        .background(isOdd ? Color.stripe : Color.clear)
+        .background(hover ? Color.white.opacity(0.04) : Color.clear)
         .contentShape(Rectangle())
+        .onHover { h in withAnimation(Motion.hover) { hover = h } }
         .contextMenu {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([job.url]) }.disabled(job.trashed)
             if case .done(let out) = job.status {
@@ -436,16 +579,25 @@ struct JobRow: View {
     @ViewBuilder private var subtitle: some View {
         switch job.status {
         case .failed(let msg):
-            Text(msg).foregroundStyle(.red)
+            Text(msg).foregroundStyle(Color.soft)
         case .skipped(let msg):
-            Text(msg).foregroundStyle(.secondary)
+            Text(msg).foregroundStyle(Color.quiet)
         case .done(let out):
-            Text(([out.lastPathComponent] + (job.trashed ? ["original moved to the Trash"] : []) + (job.note.map { [$0] } ?? []))
-                .joined(separator: " · "))
-                .foregroundStyle(.secondary)
+            let parts = [out.lastPathComponent]
+                + (job.trashed ? ["original moved to Trash"] : [])
+                + (job.note.map { [$0] } ?? [])
+            Text(parts.joined(separator: " - "))
+                .foregroundStyle(Color.quiet)
         default:
-            Text([job.detail.isEmpty ? (job.kind?.title ?? "Reading…") : job.detail, job.note].compactMap { $0 }.joined(separator: " · "))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 5) {
+                if let note = job.note {
+                    StatusDot(symbol: "exclamationmark", tone: .caution, size: 13)
+                    Text(note).foregroundStyle(Color.soft)
+                } else {
+                    Text(job.detail.isEmpty ? (job.kind?.title ?? "Reading…") : job.detail)
+                        .foregroundStyle(Color.quiet)
+                }
+            }
         }
     }
 
@@ -454,179 +606,248 @@ struct JobRow: View {
         case .ready:
             removeButton
         case .waiting:
-            Text("Waiting").font(.caption).foregroundStyle(.secondary)
+            Text("Waiting")
+                .font(.system(size: TypeScale.small))
+                .foregroundStyle(Color.quiet)
         case .running(let f):
             if let f {
-                ProgressView(value: f).frame(width: 110)
+                HStack(spacing: 8) {
+                    NeutralProgressBar(value: f).frame(width: 100)
+                    Text("\(Int((f * 100).rounded()))%")
+                        .font(.system(size: TypeScale.small))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.quiet)
+                        .frame(width: 32, alignment: .trailing)
+                }
             } else {
-                ProgressView().controlSize(.small)
+                Spinner(size: 12)
             }
         case .done(let out):
             HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Button { NSWorkspace.shared.activateFileViewerSelecting([out]) } label: { Image(systemName: "folder") }
-                    .buttonStyle(.borderless).help("Show in Finder")
+                StatusDot(symbol: "checkmark", tone: .positive, size: 17)
+                IconButton(symbol: "arrow.up.right", size: 24, symbolSize: 10, weight: .semibold,
+                           label: "Show Converted File in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([out])
+                }
                 removeButton
             }
         case .failed:
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                StatusPill(text: "Failed", tone: .danger)
                 removeButton
             }
         case .skipped:
             HStack(spacing: 6) {
-                Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                StatusPill(text: "Skipped", tone: .caution)
                 removeButton
             }
         case .cancelled:
             HStack(spacing: 6) {
-                Text("Stopped").font(.caption).foregroundStyle(.secondary)
+                Text("Stopped")
+                    .font(.system(size: TypeScale.small))
+                    .foregroundStyle(Color.quiet)
                 removeButton
             }
         }
     }
 
     private var removeButton: some View {
-        Button { converter.remove(job) } label: { Image(systemName: "xmark") }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Remove from the list")
+        IconButton(symbol: "xmark", size: 24, symbolSize: 10, weight: .semibold, label: "Remove from list") {
+            converter.remove(job)
+        }
     }
 }
 
-// MARK: - Footer
+/// File extension badge: neutral matte pill, no colour (the kind is already the group title).
+private struct FormatPill: View {
+    let ext: String
+    let kind: MediaKind?
 
-/// Status bar, as in the other apps: what is in the list and how far the conversion is.
-struct Footer: View {
+    var body: some View {
+        StatusPill(text: ext.isEmpty ? "?" : ext)
+    }
+}
+
+// MARK: - Status bar (§2, §5, §7)
+
+struct StatusBar: View {
     @State private var converter = Converter.shared
     @AppStorage("outputFolder") private var outputFolder: String = ""
+    let height: CGFloat
+
     var body: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 14) {
-                status.layoutPriority(-1)
-                if !converter.undoable.isEmpty {
-                    UndoButton { withAnimation(.smooth(duration: 0.3)) { converter.undoLast() } }
-                        .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
-                                                removal: .opacity))
+        HStack(spacing: 12) {
+            status
+            if !converter.undoable.isEmpty {
+                QuietButton(title: "Undo", symbol: "arrow.uturn.backward", size: TypeScale.small) {
+                    withAnimation(Motion.anim(Motion.standard)) { converter.undoLast() }
                 }
-                Spacer(minLength: 8)
-                Label(outputFolder.isEmpty ? "Next to originals" : URL(fileURLWithPath: outputFolder).lastPathComponent, systemImage: "folder")
-                    .help("Converted files go \(outputFolder.isEmpty ? "next to the originals" : "to " + outputFolder)")
+                .help("Undo the last conversion: remove new files and restore originals from Trash")
+                .transition(.opacity)
             }
-            .font(.callout)
-            .tone(.secondary)
-            .padding(.horizontal, 12)
-            .frame(height: Layout.footerHeight - 1)
-            .clipped()
-            // Undo rises in once the conversion has ended.
-            .animation(.smooth(duration: 0.35).delay(0.15), value: converter.undoable.isEmpty)
+            Spacer(minLength: 8)
+            HStack(spacing: 5) {
+                Image(systemName: "folder")
+                    .font(.system(size: 10, weight: .medium))
+                Text(outputFolder.isEmpty ? "Next to originals" : URL(fileURLWithPath: outputFolder).lastPathComponent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .font(.system(size: TypeScale.small))
+            .foregroundStyle(Color.quiet)
+            .help("Converted files go \(outputFolder.isEmpty ? "next to the originals" : "to " + outputFolder)")
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .padding(.horizontal, 16)
+        .frame(height: height)
+        .background(Color.window)
+        .animation(Motion.anim(Motion.standard), value: converter.undoable.isEmpty)
     }
 
     @ViewBuilder private var status: some View {
         let total = converter.jobs.count
         if converter.isRunning {
             HStack(spacing: 10) {
-                ProgressView(value: converter.overallProgress).frame(width: 120).controlSize(.small)
+                NeutralProgressBar(value: converter.overallProgress).frame(width: 110)
                 Text("\(converter.finishedCount) of \(converter.jobs.filter { $0.status != .ready }.count) converted")
+                    .font(.system(size: TypeScale.small))
                     .monospacedDigit()
+                    .foregroundStyle(Color.quiet)
             }
         } else if total == 0 {
             Text("No files")
+                .font(.system(size: TypeScale.small))
+                .foregroundStyle(Color.quiet)
         } else {
             let done = converter.doneCount, failed = converter.failedCount
             Text([
                 "\(total) \(total == 1 ? "file" : "files")",
                 done > 0 ? "\(done) converted" : nil,
                 failed > 0 ? "\(failed) failed" : nil,
-            ].compactMap { $0 }.joined(separator: " · "))
+            ].compactMap { $0 }.joined(separator: " - "))
+                .font(.system(size: TypeScale.small))
+                .monospacedDigit()
+                .foregroundStyle(Color.quiet)
         }
     }
 }
 
-/// Small capsule button in the status bar that undoes the last conversion.
-struct UndoButton: View {
-    let action: () -> Void
-    @State private var hover = false
-    var body: some View {
-        Button(action: action) {
-            Label("Undo", systemImage: "arrow.uturn.backward")
-                .font(.callout)
-                .padding(.horizontal, 9).padding(.vertical, 3)
-                .background(Capsule().fill(Color.primary.opacity(hover ? 0.12 : 0.07)))
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .tone(.primary)
-        .onHover { hover = $0 }
-        .help("Undo the conversion: delete the new files and put the originals back")
-    }
-}
+// MARK: - Modal Popups (§3, §14)
 
-/// The title bar icon: turns clockwise while converting, speeding up at the start (ease-in) and
-/// slowing down to rest upright at the end (ease-out).
-struct SpinningIcon: View {
-    let running: Bool
-    @State private var spin = Spin()
-    @State private var active = false
+/// Group settings panel over the dimmed window: 14 pt corners, `edge` border, heavy shadow,
+/// top-left close button, Esc and click-outside dismissal, scroll-blocked backdrop (§14).
+struct GroupSettingsPopup: View {
+    let kind: MediaKind
+    let close: () -> Void
+    let requestSaveAsNew: (String) -> Void
+    @Environment(AppModel.self) private var model
 
     var body: some View {
-        TimelineView(.animation(paused: !active)) { ctx in
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.system(size: 17))
-                .rotationEffect(.degrees(spin.step(ctx.date) {
-                    DispatchQueue.main.async { if !running { active = false } }
-                }))
-        }
-        .frame(width: 22)
-        .onChange(of: running, initial: true) {
-            spin.running = running
-            if running { if !active { spin.last = nil }; active = true }
-        }
-    }
+        ZStack {
+            modalBackdrop
+                .background(ScrollBlocker())
+                .ignoresSafeArea()
+                .onTapGesture(perform: close)
 
-    /// Angle and speed, advanced on each frame (not observed: the timeline redraws).
-    final class Spin {
-        var running = false
-        var last: Date?
-        private var angle = 0.0          // degrees, clockwise
-        private var speed = 0.0          // degrees per second
-        private let top = 300.0          // a turn in 1.2 s
-        private let accel = 500.0        // full speed in 0.6 s
-        /// The slow-down: from `from`, `distance` degrees in `duration` seconds, easing out.
-        private var brake: (start: Date, from: Double, distance: Double, duration: Double)?
+            if let binding = model.binding(kind) {
+                let t = binding.wrappedValue
+                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        IconButton(symbol: "xmark", size: 26, symbolSize: 11, weight: .bold, label: "Close", action: close)
+                            .keyboardShortcut(.cancelAction)
+                        Text(t.name == t.format.title ? t.name : "\(t.name) - \(t.format.title)")
+                            .font(.system(size: TypeScale.popup, weight: .semibold))
+                            .foregroundStyle(Color.strong)
+                            .lineLimit(1)
+                        Spacer()
+                        RaisedMenu(title: "Save", compact: true) {
+                            Button("Save to \"\(model.saved(kind)?.name ?? t.name)\"") { model.saveToTemplate(kind) }
+                            Button("Save as New Template…") {
+                                requestSaveAsNew(TemplateStore.shared.uniqueName(t.name))
+                            }
+                            Divider()
+                            Button("Revert to Template") { model.revert(kind) }
+                        }
+                        .disabled(!model.isModified(kind))
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.top, 16)
+                    .padding(.bottom, 12)
 
-        func step(_ now: Date, rested: () -> Void) -> Double {
-            let dt = last.map { min(max(now.timeIntervalSince($0), 0), 0.05) } ?? 0
-            last = now
-            if running {
-                brake = nil
-                speed = min(top, speed + accel * dt)
-                angle += speed * dt
-                if angle >= 360 { angle -= 360 }
-            } else if speed > 0 || brake != nil {
-                if brake == nil {
-                    // Stops upright on a half turn (the two arrows look the same every 180°), in
-                    // 0.4–0.9 s whatever the speed, starting at about the speed it had.
-                    let stop = ((angle + max(speed, 60) * 0.3) / 180).rounded(.up) * 180
-                    let d = stop - angle
-                    brake = (now, angle, d, min(max(2 * d / max(speed, 1), 0.4), 0.9))
+                    Hairline()
+
+                    ViewThatFits(in: .vertical) {
+                        ParameterForm(t: binding, collapsible: true)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 8)
+                            .padding(.bottom, 16)
+                            .fixedSize(horizontal: false, vertical: true)
+                        ScrollView {
+                            ParameterForm(t: binding, collapsible: true)
+                                .padding(.horizontal, 22)
+                                .padding(.top, 8)
+                                .padding(.bottom, 16)
+                                .overlayScroller()
+                        }
+                        .frame(height: 360)
+                    }
                 }
-                let b = brake!
-                let u = min(now.timeIntervalSince(b.start) / b.duration, 1)
-                angle = b.from + b.distance * (1 - (1 - u) * (1 - u))
-                speed = 2 * b.distance / b.duration * (1 - u)
-                if u >= 1 {
-                    angle = (b.from + b.distance).truncatingRemainder(dividingBy: 360)   // 0 or 180: same look
-                    speed = 0; brake = nil
-                    rested()
-                }
-            } else {
-                rested()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 520)
+                .background(shape.fill(Color.page))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.lineStrong, lineWidth: 1))
+                .shadow(color: .black.opacity(0.55), radius: 24, y: 10)
+                .padding(.horizontal, 48)
+                .padding(.vertical, 32)
             }
-            return angle
+        }
+    }
+}
+
+/// Small modal panel for naming a new template (§14).
+struct NewTemplatePopup: View {
+    @Binding var name: String
+    let save: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        ZStack {
+            modalBackdrop
+                .background(ScrollBlocker())
+                .ignoresSafeArea()
+                .onTapGesture(perform: close)
+
+            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    IconButton(symbol: "xmark", size: 26, symbolSize: 11, weight: .bold, label: "Close", action: close)
+                        .keyboardShortcut(.cancelAction)
+                    Text("New template")
+                        .font(.system(size: TypeScale.popup, weight: .semibold))
+                        .foregroundStyle(Color.strong)
+                    Spacer()
+                }
+                Text("Saves these settings as a template you can pick again later.")
+                    .font(.system(size: TypeScale.body))
+                    .foregroundStyle(Color.soft)
+                RaisedTextField(placeholder: "Template name", text: $name, autoFocus: true, onSubmit: save, onCancel: close)
+                HStack {
+                    Spacer()
+                    QuietButton(title: "Cancel", action: close)
+                    RaisedButton(title: "Save", primary: true, action: save)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 16)
+            .padding(.bottom, 16)
+            .frame(maxWidth: 380)
+            .background(shape.fill(Color.page))
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color.lineStrong, lineWidth: 1))
+            .shadow(color: .black.opacity(0.55), radius: 24, y: 10)
+            .padding(.horizontal, 48)
         }
     }
 }

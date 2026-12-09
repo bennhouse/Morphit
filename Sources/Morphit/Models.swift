@@ -450,6 +450,25 @@ struct ConversionTemplate: Codable, Identifiable, Equatable {
         format == o.format && audio == o.audio && video == o.video && image == o.image
     }
 
+    /// Clamps numeric fields to safe ranges (e.g. after importing external JSON).
+    func sanitized() -> ConversionTemplate {
+        var t = self
+        let trimmed = t.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        t.name = trimmed.isEmpty ? t.format.title : trimmed
+        if let b = t.audio.bitrate { t.audio.bitrate = min(max(b, 16), 640) }
+        if let r = t.audio.sampleRate { t.audio.sampleRate = min(max(r, 8000), 192000) }
+        if let d = t.audio.bitDepth, ![16, 24, 32].contains(d) { t.audio.bitDepth = nil }
+        t.audio.flacLevel = min(max(t.audio.flacLevel, 0), 12)
+        if let res = t.video.resolution { t.video.resolution = min(max(res, 144), 4320) }
+        if let fps = t.video.frameRate { t.video.frameRate = min(max(fps, 1), 240) }
+        if let ab = t.video.audioBitrate { t.video.audioBitrate = min(max(ab, 32), 640) }
+        if let crf = t.video.crf { t.video.crf = min(max(crf, 0), 63) }
+        if let vb = t.video.bitrate { t.video.bitrate = min(max(vb, 50), 200_000) }
+        if let q = t.image.quality { t.image.quality = min(max(q, 1), 100) }
+        if t.image.resize != .none, t.image.resizeValue <= 0 { t.image.resizeValue = t.image.resize.defaultValue }
+        return t
+    }
+
     /// One line for the main window: "MP3 · 320 kbps · Stereo".
     var summary: String {
         var parts = [format.title]
@@ -583,16 +602,20 @@ enum Prefs {
     }
 }
 
-/// What kind of media a file is, from its type (Finder's view of it).
+/// What kind of media a file is, from its type (Finder's view of it) with extension fallbacks.
 func mediaKind(of url: URL) -> MediaKind? {
-    guard let t = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType ?? UTType(filenameExtension: url.pathExtension) else { return nil }
-    if t.conforms(to: .image) || t.conforms(to: .rawImage) { return .image }
-    if t.conforms(to: .audio) { return .audio }
-    if t.conforms(to: .movie) || t.conforms(to: .audiovisualContent) || t.conforms(to: .video) { return .video }
-    // Types macOS doesn't know (e.g. .mkv, .opus on some systems).
-    let videoExt = ["mkv", "webm", "flv", "ts", "mts", "m2ts", "vob", "wmv", "avi", "3gp", "ogv"]
-    let audioExt = ["opus", "ogg", "oga", "wma", "ape", "wv", "dsf", "mka", "ac3", "dts", "amr"]
     let ext = url.pathExtension.lowercased()
+    if let t = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType ?? UTType(filenameExtension: ext) {
+        if t.conforms(to: .image) || t.conforms(to: .rawImage) { return .image }
+        if t.conforms(to: .audio) { return .audio }
+        if t.conforms(to: .movie) || t.conforms(to: .audiovisualContent) || t.conforms(to: .video) { return .video }
+    }
+    // Fallback for types macOS or restricted environments don't resolve via LaunchServices.
+    let imageExt: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "avif", "tif", "tiff", "bmp", "gif", "psd",
+                                 "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "jp2", "jxl", "icns"]
+    let videoExt: Set<String> = ["mp4", "m4v", "mov", "mkv", "webm", "flv", "ts", "mts", "m2ts", "vob", "wmv", "avi", "3gp", "ogv", "mpg", "mpeg"]
+    let audioExt: Set<String> = ["mp3", "m4a", "aac", "wav", "flac", "aiff", "aif", "caf", "opus", "ogg", "oga", "wma", "ape", "wv", "dsf", "mka", "ac3", "dts", "amr"]
+    if imageExt.contains(ext) { return .image }
     if videoExt.contains(ext) { return .video }
     if audioExt.contains(ext) { return .audio }
     return nil

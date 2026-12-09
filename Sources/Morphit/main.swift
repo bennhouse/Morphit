@@ -9,15 +9,22 @@ struct MorphitApp: App {
         Window("Morphit", id: "main") {
             ContentView()
                 .environment(model)
-                // No scroll bars anywhere: with "Always show" they took space and lists changed width.
-                .scrollIndicators(.never)
         }
         .defaultSize(width: 820, height: 600)
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Add Files…") { MainActions.openPanel() }.keyboardShortcut("o")
+            }
+            CommandMenu("Convert") {
+                Button("Convert All") { model.convertAll() }
+                    .disabled(Converter.shared.isRunning || !model.canStart)
+                Button("Stop Converting") { Converter.shared.stop() }
+                    .disabled(!Converter.shared.isRunning)
+                Divider()
+                Button("Clear Finished") { Converter.shared.clearFinished() }
+                    .disabled(!Converter.shared.jobs.contains(where: \.isFinished))
             }
         }
         Settings {
@@ -28,7 +35,14 @@ struct MorphitApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        MainActor.assumeIsolated { Snapshots.startIfRequested() }
+        MainActor.assumeIsolated {
+            // Studio Matte: always dark, whatever the system appearance.
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+            ClickAway.install()
+            #if DEBUG
+            Snapshots.startIfRequested()
+            #endif
+        }
     }
 
     /// Files dropped on the Dock icon or opened with "Open With › Morphit".
@@ -37,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { TemplateStore.shared.saveImmediately() }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let running = MainActor.assumeIsolated { Converter.shared.isRunning }

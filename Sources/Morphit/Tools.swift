@@ -1,12 +1,16 @@
 import Foundation
+import os
 
 /// The conversion engine inside the app (Contents/Resources/bin), copied there by build-app.sh:
 /// ffmpeg and ffprobe, static arm64 builds. Images to JPEG, PNG, HEIC, HEIF, TIFF and BMP are written
 /// by macOS itself (ImageIO).
 enum Tools {
     static var bundled: URL {
+        #if DEBUG
         if let dir = ProcessInfo.processInfo.environment["MORPHIT_TOOLS"] { return URL(fileURLWithPath: dir) }
-        return Bundle.main.resourceURL!.appendingPathComponent("bin")
+        #endif
+        if let res = Bundle.main.resourceURL { return res.appendingPathComponent("bin") }
+        return URL(fileURLWithPath: Bundle.main.bundlePath).appendingPathComponent("Contents/Resources/bin")
     }
     static var ffmpeg: URL { bundled.appendingPathComponent("ffmpeg") }
     static var ffprobe: URL { bundled.appendingPathComponent("ffprobe") }
@@ -54,6 +58,7 @@ struct ToolError: LocalizedError {
 
 /// Runs a tool to completion and collects its output.
 func runTool(_ exe: URL, _ args: [String], qos: QualityOfService = .userInitiated) async throws -> (status: Int32, stdout: Data, stderr: String) {
+    try Task.checkCancellation()
     let p = Process()
     p.executableURL = exe
     p.arguments = args
@@ -63,14 +68,25 @@ func runTool(_ exe: URL, _ args: [String], qos: QualityOfService = .userInitiate
     let out = Pipe(), err = Pipe()
     p.standardOutput = out
     p.standardError = err
+    let gate = OSAllocatedUnfairLock(initialState: (cancelled: false, started: false))
     return try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { cont in
-            // waitUntilExit() on a background thread can miss the exit and wait forever: the
-            // termination handler is reliable.
             let exited = DispatchSemaphore(value: 0)
             p.terminationHandler = { _ in exited.signal() }
-            do { try p.run() } catch { cont.resume(throwing: error); return }
-            // Both pipes on their own threads, so a large output can't fill a pipe and stall the tool.
+            let startError: Error? = gate.withLock { state in
+                if state.cancelled { return CancellationError() }
+                do {
+                    try p.run()
+                    state.started = true
+                    return nil
+                } catch {
+                    return error
+                }
+            }
+            if let startError {
+                cont.resume(throwing: startError)
+                return
+            }
             DispatchQueue.global().async {
                 let group = DispatchGroup()
                 var o = Data(), e = Data()
@@ -82,12 +98,17 @@ func runTool(_ exe: URL, _ args: [String], qos: QualityOfService = .userInitiate
             }
         }
     } onCancel: {
-        if p.isRunning { p.terminate() }
+        let shouldTerminate = gate.withLock { state -> Bool in
+            state.cancelled = true
+            return state.started
+        }
+        if shouldTerminate && p.isRunning { p.terminate() }
     }
 }
 
 /// Runs ffmpeg with `-progress pipe:1` and reports the position reached (seconds) as it goes.
 func runFFmpeg(_ args: [String], qos: QualityOfService, progress: @escaping @Sendable (Double) -> Void) async throws {
+    try Task.checkCancellation()
     let p = Process()
     p.executableURL = Tools.ffmpeg
     p.arguments = ["-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-progress", "pipe:1"] + args
@@ -97,19 +118,30 @@ func runFFmpeg(_ args: [String], qos: QualityOfService, progress: @escaping @Sen
     let out = Pipe(), err = Pipe()
     p.standardOutput = out
     p.standardError = err
+    let gate = OSAllocatedUnfairLock(initialState: (cancelled: false, started: false))
     let status: (Int32, String) = try await withTaskCancellationHandler {
         try await withCheckedThrowingContinuation { cont in
-            // waitUntilExit() on a background thread can miss the exit and wait forever: the
-            // termination handler is reliable.
             let exited = DispatchSemaphore(value: 0)
             p.terminationHandler = { _ in exited.signal() }
-            do { try p.run() } catch { cont.resume(throwing: error); return }
+            let startError: Error? = gate.withLock { state in
+                if state.cancelled { return CancellationError() }
+                do {
+                    try p.run()
+                    state.started = true
+                    return nil
+                } catch {
+                    return error
+                }
+            }
+            if let startError {
+                cont.resume(throwing: startError)
+                return
+            }
             DispatchQueue.global().async {
                 let group = DispatchGroup()
                 var e = Data()
                 group.enter()
                 DispatchQueue.global().async { e = err.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-                // Progress blocks are "key=value" lines; out_time_us is the position in the output.
                 var pending = Data()
                 let h = out.fileHandleForReading
                 while true {
@@ -130,7 +162,11 @@ func runFFmpeg(_ args: [String], qos: QualityOfService, progress: @escaping @Sen
             }
         }
     } onCancel: {
-        if p.isRunning { p.terminate() }
+        let shouldTerminate = gate.withLock { state -> Bool in
+            state.cancelled = true
+            return state.started
+        }
+        if shouldTerminate && p.isRunning { p.terminate() }
     }
     try Task.checkCancellation()
     if status.0 != 0 { throw ToolError.from(stderr: status.1, status: status.0) }

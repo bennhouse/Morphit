@@ -103,7 +103,8 @@ struct MediaPlan {
             p.args += ["-c:a", depth >= 32 ? "pcm_f32le" : depth == 24 ? "pcm_s24le" : "pcm_s16le"]
         case .flac:
             let depth = min(a.bitDepth ?? sourceDepth(src), 24)
-            p.args += ["-c:a", "flac", "-compression_level", "\(a.flacLevel)", "-sample_fmt", depth > 16 ? "s32" : "s16"]
+            let level = min(max(a.flacLevel, 0), 12)
+            p.args += ["-c:a", "flac", "-compression_level", "\(level)", "-sample_fmt", depth > 16 ? "s32" : "s16"]
             if depth > 16 { p.args += ["-bits_per_raw_sample", "24"] }
         default:
             throw ToolError(message: "\(t.format.title) isn’t an audio format.")
@@ -125,12 +126,13 @@ struct MediaPlan {
 
     /// The closest allowed rate, staying in the same family (44.1 kHz or 48 kHz) when possible.
     static func nearestRate(_ r: Int, _ allowed: [Int]) -> Int {
-        if r > allowed.max()! {
+        guard let maxAllowed = allowed.max() else { return r }
+        if r > maxAllowed {
             let family44 = r % 11025 == 0
             if family44, allowed.contains(44100) { return 44100 }
-            return allowed.max()!
+            return maxAllowed
         }
-        return allowed.min { abs($0 - r) < abs($1 - r) }!
+        return allowed.min { abs($0 - r) < abs($1 - r) } ?? maxAllowed
     }
 
     // MARK: Video output
@@ -182,7 +184,9 @@ struct MediaPlan {
             codec = src
         } else {
             codec = fmt.videoCodecs.first
-            if !containerTakes { p.notes.append("\(v.codec.uppercased()) can’t go in \(fmt.title): converted to \(fmt.videoCodecs.first!.title).") }
+            if !containerTakes, let fallback = fmt.videoCodecs.first {
+                p.notes.append("\(v.codec.uppercased()) can’t go in \(fmt.title): converted to \(fallback.title).")
+            }
         }
 
         p.args += ["-map", "0:\(v.index)"]
@@ -233,12 +237,17 @@ struct MediaPlan {
         // Subtitles: copied in MKV; text subtitles become mov_text in MP4/MOV; WebM drops them.
         if s.keepSubtitles {
             let text: Set<String> = ["subrip", "ass", "ssa", "mov_text", "webvtt", "text"]
-            for (i, sub) in info.subtitles.enumerated() {
+            var outSub = 0
+            for sub in info.subtitles {
                 switch fmt {
                 case .mkv:
-                    p.args += ["-map", "0:\(sub.index)", "-c:s:\(i)", "copy"]
-                case .mp4, .mov where text.contains(sub.codec):
-                    p.args += ["-map", "0:\(sub.index)", "-c:s:\(i)", "mov_text"]
+                    p.args += ["-map", "0:\(sub.index)", "-c:s:\(outSub)", "copy"]
+                    outSub += 1
+                case .mp4, .mov:
+                    if text.contains(sub.codec) {
+                        p.args += ["-map", "0:\(sub.index)", "-c:s:\(outSub)", "mov_text"]
+                        outSub += 1
+                    }
                 default: break
                 }
             }

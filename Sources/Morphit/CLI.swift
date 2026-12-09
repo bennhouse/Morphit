@@ -7,15 +7,16 @@ enum CLI {
     static func run(_ a: [String]) async {
         switch a[0] {
         case "--probe":
+            guard a.count > 1 else { print("error: missing file argument"); return }
             do {
-                let i = try await Probe.run(URL(fileURLWithPath: a[1]))
+                let i = try await Probe.run(URL(fileURLWithPath: a[1]).standardizedFileURL)
                 print("duration \(i.duration)s, bitrate \(i.formatBitrate ?? 0), format \(i.formatName)")
                 for s in i.streams {
                     print("  #\(s.index) \(s.type) \(s.codec) \(s.width)x\(s.height) \(String(format: "%.3f", s.fps))fps rot \(s.rotation) br \(s.bitrate ?? 0) \(s.sampleRate)Hz \(s.channels)ch \(s.sampleFormat) \(s.bitsPerSample)bit \(s.pixelFormat)\(s.isCover ? " cover" : "")")
                 }
             } catch { print("error: \(error.localizedDescription)") }
         case "--convert", "--plan":
-            guard let t = try? JSONDecoder().decode(ConversionTemplate.self, from: Data(a[1].utf8)) else {
+            guard a.count > 1, let t = try? JSONDecoder().decode(ConversionTemplate.self, from: Data(a[1].utf8)) else {
                 print("error: unreadable template JSON"); return
             }
             var files: [URL] = []
@@ -23,11 +24,11 @@ enum CLI {
             var out: URL? = nil, cpu = CPULevel.balanced, trash = false, stopAfter: Double? = nil
             while i < a.count {
                 switch a[i] {
-                case "--out": out = URL(fileURLWithPath: a[i + 1]); i += 2
-                case "--cpu": cpu = CPULevel(rawValue: a[i + 1]) ?? .balanced; i += 2
+                case "--out" where i + 1 < a.count: out = URL(fileURLWithPath: a[i + 1]).standardizedFileURL; i += 2
+                case "--cpu" where i + 1 < a.count: cpu = CPULevel(rawValue: a[i + 1]) ?? .balanced; i += 2
                 case "--trash": trash = true; i += 1
-                case "--stop-after": stopAfter = Double(a[i + 1]); i += 2
-                default: files.append(URL(fileURLWithPath: a[i])); i += 1
+                case "--stop-after" where i + 1 < a.count: stopAfter = Double(a[i + 1]); i += 2
+                default: files.append(URL(fileURLWithPath: a[i]).standardizedFileURL); i += 1
                 }
             }
             if a[0] == "--plan" {
@@ -48,7 +49,7 @@ enum CLI {
             Prefs.outputFolder = out; Prefs.cpu = cpu; Prefs.trashOriginals = trash
             defer { Prefs.outputFolder = saved.0; Prefs.cpu = saved.1; Prefs.trashOriginals = saved.2 }
             let c = Converter.shared
-            c.add(files)
+            await c.addAsync(files)
             let start = Date()
             c.enqueue(c.jobs, t)
             if let stopAfter {   // test of Stop: no partial file may remain, originals untouched
@@ -65,8 +66,7 @@ enum CLI {
             }
             print(String(format: "%.1f s", Date().timeIntervalSince(start)))
         case "--settings-roundtrip":
-            // Writes the current settings and templates to FILE, reads them back and compares.
-            // Changes nothing in the app's own settings.
+            guard a.count > 1 else { print("error: missing file argument"); return }
             let url = URL(fileURLWithPath: a[1])
             do {
                 var b = SettingsBackup.current()
@@ -77,7 +77,7 @@ enum CLI {
                 full.video.codec = .av1; full.video.quality = .low; full.video.resolution = 720; full.video.frameRate = 29.97
                 full.video.audio = .reencode; full.video.audioBitrate = 96; full.video.crf = 30; full.video.encoder = .software; full.video.bitrate = 4000
                 full.image.quality = 70; full.image.resize = .megapixels; full.image.resizeValue = 2.5; full.image.metadata = .removeLocation
-                full.image.color = .sRGB; full.image.tiffCompression = .none; full.image.lossless = true; full.image.enlarge = true
+                full.image.color = .sRGB; full.image.tiffCompression = TIFFCompression.none; full.image.lossless = true; full.image.enlarge = true
                 b.templates.append(full)
                 try b.write(url)
                 let back = try SettingsBackup.read(url)

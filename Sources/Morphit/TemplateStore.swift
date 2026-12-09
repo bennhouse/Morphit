@@ -8,7 +8,9 @@ import UserNotifications
 final class TemplateStore {
     static let shared = TemplateStore()
 
-    var templates: [ConversionTemplate] { didSet { save() } }
+    var templates: [ConversionTemplate] { didSet { scheduleSave() } }
+    private var saveTask: Task<Void, Never>?
+    private weak var activeUndoManager: UndoManager?
 
     private static var file: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Morphit")
@@ -29,6 +31,7 @@ final class TemplateStore {
         } else {
             templates = ConversionTemplate.builtIn
         }
+        #if DEBUG
         // Development aid with MORPHIT_SNAPSHOT: MORPHIT_DEMO_TEMPLATE='<template JSON>' shows that
         // template first and selected, and nothing is saved.
         if let json = ProcessInfo.processInfo.environment["MORPHIT_DEMO_TEMPLATE"],
@@ -36,12 +39,31 @@ final class TemplateStore {
             Self.demo = t.id
             templates.insert(t, at: 0)
         }
+        #endif
     }
 
     private static var demo: UUID?
 
-    private func save() {
+    private func scheduleSave() {
         guard Self.demo == nil else { return }
+        let snapshot = templates
+        let target = Self.file
+        saveTask?.cancel()
+        saveTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            await Task.detached(priority: .utility) {
+                let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let data = try? enc.encode(snapshot) { try? data.write(to: target, options: .atomic) }
+            }.value
+        }
+    }
+
+    /// Flushes any pending debounced write synchronously (e.g. on app termination).
+    func saveImmediately() {
+        guard Self.demo == nil, saveTask != nil else { return }
+        saveTask?.cancel()
+        saveTask = nil
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(templates) { try? data.write(to: Self.file, options: .atomic) }
     }
@@ -81,18 +103,19 @@ final class TemplateStore {
     func delete(_ t: ConversionTemplate, undoManager: UndoManager? = nil) {
         guard let i = templates.firstIndex(where: { $0.id == t.id }) else { return }
         templates.remove(at: i)
-        undoManager?.registerUndo(withTarget: self) { store in
-            MainActor.assumeIsolated { store.restore(t, at: i, undoManager: undoManager) }
+        if let undoManager { activeUndoManager = undoManager }
+        activeUndoManager?.registerUndo(withTarget: self) { store in
+            MainActor.assumeIsolated { store.restore(t, at: i) }
         }
-        undoManager?.setActionName("Delete Template")
+        activeUndoManager?.setActionName("Delete Template")
     }
 
-    private func restore(_ t: ConversionTemplate, at i: Int, undoManager: UndoManager?) {
+    private func restore(_ t: ConversionTemplate, at i: Int) {
         templates.insert(t, at: min(i, templates.count))
-        undoManager?.registerUndo(withTarget: self) { store in
-            MainActor.assumeIsolated { store.delete(t, undoManager: undoManager) }
+        activeUndoManager?.registerUndo(withTarget: self) { store in
+            MainActor.assumeIsolated { store.delete(t) }
         }
-        undoManager?.setActionName("Delete Template")
+        activeUndoManager?.setActionName("Delete Template")
         NotificationCenter.default.post(name: .templateRestored, object: t.id)
     }
 
