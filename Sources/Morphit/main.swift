@@ -30,6 +30,7 @@ struct MorphitApp: App {
         Settings {
             SettingsView()
         }
+        .windowStyle(.hiddenTitleBar)
     }
 }
 

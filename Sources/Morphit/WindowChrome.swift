@@ -13,18 +13,10 @@ enum WindowChrome {
 
     @MainActor
     static func configure(_ window: NSWindow) {
-        let id = ObjectIdentifier(window)
-        guard observers[id] == nil else { placeLights(window); return }
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.titlebarSeparatorStyle = .none
-        window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = false
-        window.backgroundColor = .matteWindow
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.tabbingMode = .disallowed
-        if let tb = window.toolbar { tb.isVisible = false }
+        applyChrome(window)
         placeLights(window)
+        let id = ObjectIdentifier(window)
+        guard observers[id] == nil else { return }
 
         let nc = NotificationCenter.default
         let layoutNames: [Notification.Name] = [
@@ -38,7 +30,12 @@ enum WindowChrome {
         ]
         var tokens: [NSObjectProtocol] = layoutNames.map { name in
             nc.addObserver(forName: name, object: window, queue: .main) { note in
-                MainActor.assumeIsolated { if let w = note.object as? NSWindow { placeLights(w) } }
+                MainActor.assumeIsolated {
+                    if let w = note.object as? NSWindow {
+                        if name == NSWindow.didBecomeKeyNotification { applyChrome(w) }
+                        placeLights(w)
+                    }
+                }
             }
         }
         tokens.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
@@ -49,6 +46,19 @@ enum WindowChrome {
             }
         })
         observers[id] = tokens
+    }
+
+    @MainActor
+    private static func applyChrome(_ window: NSWindow) {
+        if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
+        if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
+        if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
+        if !window.styleMask.contains(.fullSizeContentView) { window.styleMask.insert(.fullSizeContentView) }
+        if window.isMovableByWindowBackground { window.isMovableByWindowBackground = false }
+        if window.backgroundColor != .matteWindow { window.backgroundColor = .matteWindow }
+        if window.appearance?.name != .darkAqua { window.appearance = NSAppearance(named: .darkAqua) }
+        if window.tabbingMode != .disallowed { window.tabbingMode = .disallowed }
+        if let tb = window.toolbar, tb.isVisible { tb.isVisible = false }
     }
 
     @MainActor

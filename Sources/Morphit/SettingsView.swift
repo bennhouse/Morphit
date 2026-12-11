@@ -42,6 +42,8 @@ struct SettingsView: View {
             .opacity(contentOpacity)
         }
         .ignoresSafeArea(.container, edges: .top)
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background(Color.window)
         .tint(.white)
         .focusEffectDisabled()

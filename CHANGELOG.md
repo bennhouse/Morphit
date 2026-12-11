@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.1
 
+- Settings window: the title bar no longer comes back when the window is focused again; it keeps the dark matte look.
 - New icon, redrawn with the rest of the suite from one shared design (same glass parts, light, shadows and safe area on every icon).
 - In each group's header the X comes before Play (X left, Play right).
 - The title bar's clear button is now **Clear Finished**, with an eraser symbol: it removes the files that have been through a conversion (converted, failed or stopped) and is enabled only when there are some. Files not yet converted stay.
