@@ -2,6 +2,8 @@
 
 # Morphit
 
+**Status:** Stable · part of [Selfmade Utilities](https://github.com/bennhouse)
+
 Morphit converts audio, video and images. It is a single window: drop files or folders, and each kind of file goes into its own group (Video, Audio, Images), with its own template.
 
 ## How it works
